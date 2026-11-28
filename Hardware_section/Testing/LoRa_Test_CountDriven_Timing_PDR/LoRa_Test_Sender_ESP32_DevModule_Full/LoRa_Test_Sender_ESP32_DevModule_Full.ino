@@ -12,6 +12,7 @@
 
   Note: +OK means the module accepted the send command; it does not confirm
   that the receiver received the packet.
+  DATA packets are transmitted only after a receiver GRANT message.
 */
 #include <Arduino.h>
 #include <Wire.h>
@@ -39,10 +40,13 @@ static const uint32_t AT_TIMEOUT_MS = 10000;  // Increased from 2500 ms
 static const uint32_t RADIO_SETUP_DELAY_MS = 300;
 
 String rxLine;
-String deferredLine;
+String deferredLines[8];
+uint8_t deferredLineCount = 0;
 bool active = false;
 bool stopping = false;
 bool sendBusy = false;
+bool dataAckPending = false;
+uint16_t pendingAckSeq = 0;
 
 uint32_t sessionId = 0;
 uint32_t startedAt = 0;
@@ -60,6 +64,18 @@ uint16_t txAttempts = 0;
 uint16_t txAccepted = 0;
 uint16_t txErrors = 0;
 uint16_t sequenceNo = 1;
+
+String makeData(uint16_t seq);
+void sendGrantedData(uint16_t seq);
+
+void queueDeferredLine(const String &line) {
+  if (!line.startsWith("+RCV=")) return;
+  if (deferredLineCount < 8) {
+    deferredLines[deferredLineCount++] = line;
+  } else {
+    Serial.println("{\"type\":\"sender_warning\",\"message\":\"DEFERRED_RCV_QUEUE_FULL\"}");
+  }
+}
 
 void queryRadio(const char *command) {
   lora.println(command);
@@ -129,9 +145,7 @@ bool sendPayload(const String &payload, uint32_t timeout = AT_TIMEOUT_MS) {
     char c = (char)lora.read();
     if (c == '\n' && rxLine.length()) {
       rxLine.trim();
-      if (rxLine.startsWith("+RCV=") && deferredLine.isEmpty()) {
-        deferredLine = rxLine;
-      }
+      queueDeferredLine(rxLine);
       rxLine = "";
     } else if (c != '\r' && c != '\n' && rxLine.length() < 512) {
       rxLine += c;
@@ -173,14 +187,9 @@ bool sendPayload(const String &payload, uint32_t timeout = AT_TIMEOUT_MS) {
           }
 
           if (line.startsWith("+RCV=")) {
-            // Keep one inbound LoRa line for normal protocol processing.
-            if (deferredLine.isEmpty()) {
-              deferredLine = line;
-            } else {
-              Serial.println(
-                "{\"type\":\"sender_warning\",\"message\":\"DEFERRED_RCV_QUEUE_FULL\"}"
-              );
-            }
+            // Preserve every inbound control packet, including DATA_ACK and
+            // the following GRANT, until the current AT+SEND transaction ends.
+            queueDeferredLine(line);
           } else {
             Serial.printf(
               "{\"type\":\"sender_at_info\",\"line\":\"%s\"}\n",
@@ -273,7 +282,9 @@ void handlePayload(const String &p) {
     intervalMs = max((uint32_t)1, duration / (uint32_t)count);
     if (!slotCycleMs) slotCycleMs = intervalMs;
     startedAt = millis() + startDelay;
-    nextSendAt = startedAt + slotOffset;
+    nextSendAt = UINT32_MAX;
+    dataAckPending = false;
+    pendingAckSeq = 0;
 
     if (sendPayload("START_ACK|" + String(sessionId) + "|" + String(NODE_ID))) {
       active = true;
@@ -295,6 +306,34 @@ void handlePayload(const String &p) {
     return;
   }
 
+  if (p.startsWith("GRANT|") && active) {
+    int a = p.indexOf('|', 7);
+    int b = (a >= 0) ? p.indexOf('|', a + 1) : -1;
+    if (a < 0) return;
+    uint32_t sid = (uint32_t)p.substring(6, a).toInt();
+    uint16_t seq = (uint16_t)p.substring(a + 1, b >= 0 ? b : p.length()).toInt();
+    int grantNode = b >= 0 ? p.substring(b + 1).toInt() : NODE_ID;
+    if (sid != sessionId || grantNode != NODE_ID || seq < 1 || seq > targetPackets) return;
+    sendPayload("GRANT_ACK|" + String(sessionId) + "|" + String(NODE_ID) + "|" + String(seq));
+    Serial.printf("{\"type\":\"sender_grant_ack\",\"session\":%lu,\"seq\":%u}\n",
+                  (unsigned long)sessionId, seq);
+    sendGrantedData(seq);
+    return;
+  }
+
+  if (p.startsWith("DATA_ACK|") && active) {
+    int a = p.indexOf('|', 9);
+    int b = (a >= 0) ? p.indexOf('|', a + 1) : -1;
+    uint32_t sid = a >= 0 ? (uint32_t)p.substring(9, a).toInt() : 0;
+    uint16_t seq = (a >= 0) ? (uint16_t)p.substring(a + 1, b >= 0 ? b : p.length()).toInt() : 0;
+    if (sid == sessionId && seq == pendingAckSeq) {
+      dataAckPending = false;
+      Serial.printf("{\"type\":\"sender_data_ack\",\"session\":%lu,\"seq\":%u}\n",
+                    (unsigned long)sessionId, seq);
+    }
+    return;
+  }
+
   if (p.startsWith("STOP|") && active &&
       (uint32_t)p.substring(5).toInt() == sessionId) {
     stopping = true;
@@ -310,9 +349,10 @@ void handleLine(const String &line) {
 }
 
 void readLoRa() {
-  if (deferredLine.length()) {
-    String s = deferredLine;
-    deferredLine = "";
+  while (deferredLineCount) {
+    String s = deferredLines[0];
+    for (uint8_t i = 1; i < deferredLineCount; i++) deferredLines[i - 1] = deferredLines[i];
+    deferredLineCount--;
     handleLine(s);
   }
 
@@ -360,6 +400,40 @@ String makeData(uint16_t seq) {
   p += "|MZ=" + String(magSensor.getZ(), 2);
 
   return p;
+}
+
+void sendGrantedData(uint16_t seq) {
+  if (!active || sendBusy) {
+    Serial.println("{\"type\":\"sender_error\",\"message\":\"GRANT_REJECTED_BUSY\"}");
+    return;
+  }
+
+  String packet = makeData(seq);
+  const uint32_t txStart = millis();
+  const uint32_t sincePreviousStart = txAttempts ? (uint32_t)(txStart - lastTxStartMs) : 0;
+  txAttempts++;
+  bool ok = sendPayload(packet);
+  const uint32_t txEnd = millis();
+  const uint32_t transactionMs = (uint32_t)(txEnd - txStart);
+  txDurationSumMs += transactionMs;
+  if (transactionMs < txDurationMinMs) txDurationMinMs = transactionMs;
+  if (transactionMs > txDurationMaxMs) txDurationMaxMs = transactionMs;
+  if (ok) {
+    txAccepted++;
+    dataAckPending = true;
+    pendingAckSeq = seq;
+  } else {
+    txErrors++;
+    dataAckPending = false;
+  }
+
+  Serial.printf(
+    "{\"type\":\"token_tx_timing\",\"session\":%lu,\"seq\":%u,\"attempt\":%u,\"module_accepted\":%s,\"tx_start_ms\":%lu,\"tx_end_ms\":%lu,\"send_transaction_ms\":%lu,\"since_previous_tx_start_ms\":%lu}\n",
+    (unsigned long)sessionId, seq, txAttempts, ok ? "true" : "false",
+    (unsigned long)txStart, (unsigned long)txEnd, (unsigned long)transactionMs,
+    (unsigned long)sincePreviousStart);
+  lastTxStartMs = txStart;
+  lastTxEndMs = txEnd;
 }
 
 void finishTest(const char *reason) {
@@ -438,47 +512,6 @@ void loop() {
     return;
   }
 
-  if (txAccepted >= targetPackets) {
-    finishTest("target_reached");
-    return;
-  }
-
-  if ((int32_t)(now - nextSendAt) >= 0) {
-    String packet = makeData(sequenceNo);
-    const uint16_t thisSeq = sequenceNo;
-    const uint32_t txStart = millis();
-    const uint32_t sincePreviousStart = txAttempts ? (uint32_t)(txStart - lastTxStartMs) : 0;
-    txAttempts++;
-    bool ok = sendPayload(packet);
-    const uint32_t txEnd = millis();
-    const uint32_t transactionMs = (uint32_t)(txEnd - txStart);
-    txDurationSumMs += transactionMs;
-    if (transactionMs < txDurationMinMs) txDurationMinMs = transactionMs;
-    if (transactionMs > txDurationMaxMs) txDurationMaxMs = transactionMs;
-
-    if (ok) txAccepted++;
-    else txErrors++;
-
-    Serial.printf(
-      "{\"type\":\"tx_timing\",\"session\":%lu,\"seq\":%u,"
-      "\"attempt\":%u,\"module_accepted\":%s,\"tx_start_ms\":%lu,"
-      "\"tx_end_ms\":%lu,\"send_transaction_ms\":%lu,"
-      "\"since_previous_tx_start_ms\":%lu,\"tx_attempts\":%u,"
-      "\"tx_accepted\":%u,\"tx_errors\":%u}\n",
-      (unsigned long)sessionId, thisSeq, txAttempts, ok ? "true" : "false",
-      (unsigned long)txStart, (unsigned long)txEnd, (unsigned long)transactionMs,
-      (unsigned long)sincePreviousStart, txAttempts, txAccepted, txErrors
-    );
-
-    // Sequence identifies every attempted payload, including AT-ACK timeouts.
-    sequenceNo++;
-    if (sequenceNo > 1000) sequenceNo = 1000; // receiver bitmap supports 1..1000
-    lastTxStartMs = txStart;
-    lastTxEndMs = txEnd;
-
-    // Keep the node in its repeating TDMA slot. If a radio transaction takes
-    // longer than the cycle, transmit immediately after it finishes.
-    uint32_t scheduledNext = txStart + slotCycleMs;
-    nextSendAt = (int32_t)(scheduledNext - txEnd) > 0 ? scheduledNext : txEnd;
-  }
+  // In token mode, DATA is sent only from the GRANT handler above.
+  (void)now;
 }
