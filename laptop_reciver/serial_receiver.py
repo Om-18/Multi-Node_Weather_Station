@@ -76,6 +76,10 @@ try:
         try:
 
             data = json.loads(line)
+            if not isinstance(data, dict) or "nodeId" not in data:
+                print("Invalid data - missing nodeId")
+                print("--------------------------------")
+                continue
 
         except json.JSONDecodeError:
 
